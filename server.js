@@ -1288,8 +1288,8 @@ function usdtdMerged() {
   for (const k of usdtdHistory) byT.set(k[0], { t: k[0], o: k[1], h: k[2], l: k[3], c: k[4] });
   for (const [t, c] of usdtdLive) {
     const p = byT.get(t);
-    if (p) { p.h = Math.max(p.h, c.h); p.l = Math.min(p.l, c.l); p.c = c.c; }
-    else byT.set(t, { ...c });
+    // 히스토리(트레이딩뷰 CSV)에 있는 날은 히스토리를 그대로 사용 - 코인게코 값으로 덮어쓰지 않음. 히스토리에 없는 날만 직접 쌓은 값 사용
+    if (!p) byT.set(t, { ...c });
   }
   return [...byT.values()].sort((a, b) => a.t - b.t);
 }
