@@ -4,6 +4,9 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import http from 'http';
 import https from 'https';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
 const PORT = process.env.PORT || 3000;
 const POLL_INTERVAL_MS = 60000; // 60초마다 REST 호출 (weight 40 * 1회/분 = 40/분, 한도 2400/분 대비 매우 여유있음)
@@ -1264,6 +1267,58 @@ setInterval(() => {
   runCycleScreenerJob({ triggeredBy: 'schedule' }).catch((e) => console.log('[cycleScreener] job error:', e.message));
 }, 250);
 
+// ── USDT.D (테더 도미넌스) ─────────────────────────────────────────
+// 과거 일봉: usdtd_history.json (트레이딩뷰 CRYPTOCAP:USDT.D 내보내기, 서버와 같은 폴더)
+// 오늘 이후: 코인게코 /global 의 USDT 점유율을 60초마다 받아 일봉(UTC 기준)을 직접 쌓음.
+// ※ 코인게코 값은 트레이딩뷰와 소수점 단위로 조금 다를 수 있음 / 서버가 꺼져 있던 날은 빈 날로 남음(히스토리 파일을 가끔 갱신하면 메워짐)
+const USDTD_HISTORY_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'usdtd_history.json');
+let usdtdHistory = [];
+try {
+  usdtdHistory = JSON.parse(fs.readFileSync(USDTD_HISTORY_FILE, 'utf8')).candles || [];
+  console.log('[usdtd] 히스토리 로드:', usdtdHistory.length, '개');
+} catch (e) {
+  console.log('[usdtd] 히스토리 파일 없음/읽기 실패:', e.message);
+}
+const usdtdLive = new Map(); // 일 시작(ms, UTC) -> { t, o, h, l, c }
+let usdtdLastError = null;
+let usdtdLastAt = null;
+
+function usdtdMerged() {
+  const byT = new Map();
+  for (const k of usdtdHistory) byT.set(k[0], { t: k[0], o: k[1], h: k[2], l: k[3], c: k[4] });
+  for (const [t, c] of usdtdLive) {
+    const p = byT.get(t);
+    if (p) { p.h = Math.max(p.h, c.h); p.l = Math.min(p.l, c.l); p.c = c.c; }
+    else byT.set(t, { ...c });
+  }
+  return [...byT.values()].sort((a, b) => a.t - b.t);
+}
+
+async function pollUsdtd() {
+  try {
+    const j = await httpsGetJson('https://api.coingecko.com/api/v3/global', 10000, { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' });
+    const v = j && j.data && j.data.market_cap_percentage && j.data.market_cap_percentage.usdt;
+    if (!Number.isFinite(v)) throw new Error('응답에 usdt 점유율 없음');
+    const now = Date.now();
+    const t = now - (now % 86400000);
+    let c = usdtdLive.get(t);
+    if (!c) {
+      const prev = usdtdMerged().filter((x) => x.t < t).pop();
+      const o = prev ? prev.c : v;
+      c = { t, o, h: Math.max(o, v), l: Math.min(o, v), c: v };
+      usdtdLive.set(t, c);
+      for (const k of [...usdtdLive.keys()]) if (k < t - 10 * 86400000) usdtdLive.delete(k);
+    } else {
+      c.h = Math.max(c.h, v); c.l = Math.min(c.l, v); c.c = v;
+    }
+    usdtdLastError = null;
+    usdtdLastAt = now;
+  } catch (e) {
+    usdtdLastError = e.message;
+    console.log('[usdtd] 폴링 실패:', e.message);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET');
@@ -1322,6 +1377,17 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(err.isBanSkip ? 429 : 502, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: err.message, bannedRemainingSec: isBinanceBanned() ? binanceBanRemainingSec() : undefined }));
     }
+    return;
+  }
+
+  // USDT.D 일봉: /usdtd/candles (전체) 또는 /usdtd/candles?tail=3 (최근 N개)
+  if (reqUrl.pathname === '/usdtd/candles') {
+    const tail = parseInt(reqUrl.searchParams.get('tail') || '0', 10);
+    let arr = usdtdMerged();
+    if (tail > 0) arr = arr.slice(-tail);
+    res.setHeader('Cache-Control', 'no-store');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ candles: arr.map((c) => [c.t, c.o, c.h, c.l, c.c]), live: usdtdLive.size > 0, lastAt: usdtdLastAt, lastError: usdtdLastError }));
     return;
   }
 
@@ -1790,6 +1856,8 @@ setInterval(() => {
 
 server.listen(PORT, () => {
   console.log('Proxy (REST polling mode) listening on port', PORT);
+  pollUsdtd();
+  setInterval(pollUsdtd, 60000);
 });
 
 pollLoop();
